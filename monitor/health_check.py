@@ -82,6 +82,26 @@ NYSE_HOLIDAYS = {
     date(2026, 9, 7),    # Labor Day
     date(2026, 11, 26),  # Thanksgiving
     date(2026, 12, 25),  # Christmas
+    date(2027, 1, 1),    # New Year's Day
+    date(2027, 1, 18),   # MLK Day
+    date(2027, 2, 15),   # Presidents' Day
+    date(2027, 3, 26),   # Good Friday
+    date(2027, 5, 31),   # Memorial Day
+    date(2027, 6, 18),   # Juneteenth (observed)
+    date(2027, 7, 5),    # Independence Day (observed)
+    date(2027, 9, 6),    # Labor Day
+    date(2027, 11, 25),  # Thanksgiving
+    date(2027, 12, 24),  # Christmas (observed)
+    # New Year's Day 2028 is a Saturday and is not observed on a weekday.
+    date(2028, 1, 17),   # MLK Day
+    date(2028, 2, 21),   # Presidents' Day
+    date(2028, 4, 14),   # Good Friday
+    date(2028, 5, 29),   # Memorial Day
+    date(2028, 6, 19),   # Juneteenth
+    date(2028, 7, 4),    # Independence Day
+    date(2028, 9, 4),    # Labor Day
+    date(2028, 11, 23),  # Thanksgiving
+    date(2028, 12, 25),  # Christmas
 }
 
 # NYSE 1:00pm ET early closes. Same maintenance caveat as NYSE_HOLIDAYS —
@@ -96,6 +116,9 @@ NYSE_HOLIDAYS = {
 NYSE_EARLY_CLOSE = {
     date(2026, 11, 27): time(13, 0),  # day after Thanksgiving
     date(2026, 12, 24): time(13, 0),  # Christmas Eve
+    date(2027, 11, 26): time(13, 0),  # day after Thanksgiving
+    date(2028, 7, 3): time(13, 0),    # day before Independence Day
+    date(2028, 11, 24): time(13, 0),  # day after Thanksgiving
 }
 
 
