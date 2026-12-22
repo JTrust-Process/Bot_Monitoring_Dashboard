@@ -1,5 +1,6 @@
 "use client";
 
+import rules from "../run-status.json";
 import { useEffect, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
 
@@ -253,7 +254,7 @@ function deriveStatus(bot, runs, errors, payload = {}) {
   let status = "ok";
   let label  = "Healthy";
 
-  if (minSince == null) {
+  if (minSince == null || !Number.isFinite(minSince)) {
     status = "bad"; label = "Down";
     reasons.push("No runs on record.");
   } else if (minSince > bot.expectedMinutes * 2) {
@@ -265,6 +266,17 @@ function deriveStatus(bot, runs, errors, payload = {}) {
   }
 
   const sixHrAgo = Date.now() - 6 * 3600 * 1000;
+  const normalize = value => typeof value === "string" ? value.trim().toLowerCase() : "";
+  const finished = runs.slice(0, rules.window).find(r => !rules.active.includes(normalize(r?.status)));
+  const outcome = normalize(finished?.status);
+  if (rules.failure.includes(outcome)) {
+    status = "bad"; label = "Down";
+    reasons.push("Last run " + outcome);
+  } else if (!rules.success[bot.name].includes(outcome) || minSince < 0 || !Number.isFinite(minSince)) {
+    if (status === "ok") { status = "warn"; label = "Degraded"; }
+    reasons.push(outcome === "warning" ? "Last run warning" : "No reliable successful outcome");
+  }
+
   const recentErrors = errors.filter(e => new Date(e[bot.cols.errorTs]).getTime() >= sixHrAgo);
   const errCount = recentErrors.length;
 
@@ -358,7 +370,7 @@ export default function HealthDashboard() {
         // reconcile them from the UI.
         const stuckCutoff = new Date(Date.now() - STUCK_RUN_MINUTES * 60000).toISOString();
         const [r, e, st] = await Promise.all([
-          sb.from("bot_runs").select("*").order(bot.cols.runStarted, { ascending: false }).limit(50),
+          sb.from("bot_runs").select("*").order(bot.cols.runStarted, { ascending: false }).limit(rules.window),
           sb.from("bot_errors").select("*").order(bot.cols.errorTs, { ascending: false }).limit(20),
           sb.from("bot_runs")
             .select("id", { count: "exact", head: true })
@@ -378,9 +390,9 @@ export default function HealthDashboard() {
           errorsErr: e.error?.message || null,
           // null (not 0) when the count query failed — 0 would assert
           // "no stuck runs" on no evidence.
-          stuckCount: st.error ? null : (st.count ?? 0),
-          stuckErr:   st.error?.message || null,
-          err: r.error?.message || e.error?.message || st.error?.message || null,
+          stuckCount: st.error ? null : st.count,
+          stuckErr:   st.error?.message || (!Number.isInteger(st.count) || st.count < 0 ? "Missing stuck count" : null),
+          err: r.error?.message || e.error?.message || st.error?.message || (!Number.isInteger(st.count) || st.count < 0 ? "Missing stuck count" : null),
           configured: true,
         };
       } catch (err) {

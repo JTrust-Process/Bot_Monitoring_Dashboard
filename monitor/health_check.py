@@ -23,12 +23,14 @@ Recovery behaviour:
 """
 
 import json
+from pathlib import Path
 import os
 import sys
+from threading import Lock
 import time as time_module
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional, Tuple
+from typing import Literal, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 import requests
@@ -153,6 +155,12 @@ class BotStatus:
     # having no history. Consumed by should_attempt_restart, which must
     # refuse rather than guess when the monitor cannot see run history.
     runs_query_failed:     bool = False
+    in_flight: bool = False
+    confirmed_success: bool = False
+
+    @property
+    def pending(self) -> bool:
+        return self.in_flight and not self.confirmed_success
 
 
 BOTS = [
@@ -233,8 +241,7 @@ def ping_deadman() -> None:
 
       * GitHub disables `schedule:` triggers after 60 days of repository
         inactivity — and a quiet period is exactly when you stop looking.
-      * A missing HEALTH_WEBHOOK_URL prints "no webhook configured" and
-        exits 0.
+      * A missing HEALTH_WEBHOOK_URL prevents alert delivery.
       * An uncaught exception red-Xes a job in a tab you are not watching.
 
     A dead-man's switch inverts the signal: an external service expects a
@@ -302,6 +309,39 @@ def in_market_hours(now_utc: datetime) -> bool:
 
 # ── Per-bot check ─────────────────────────────────────────────────────────────
 
+RULES = json.loads((Path(__file__).resolve().parents[1] / "dashboard/run-status.json").read_text())
+
+
+def run_label(value):
+    return value.strip().lower() if isinstance(value, str) else ""
+
+
+# Poll time is captured before sequential reads. Allow small clock skew
+# and normal collection latency, without extending stale thresholds.
+FUTURE_TOLERANCE_SECONDS = 30
+
+
+def apply_outcome(status, reasons, name, label, age):
+    if status == "muted" and label not in RULES["failure"]:
+        return status
+    if label in RULES["failure"]:
+        reasons.append(f"Last run {label}")
+        return "down"
+    if label not in RULES["success"][name]:
+        reasons.append("Last run warning" if label == "warning" else "No confirmed terminal status")
+    elif age is None or age < -FUTURE_TOLERANCE_SECONDS / 60:
+        reasons.append("Missing or future timestamp")
+    else:
+        return status
+    return "degraded" if status != "down" else status
+
+
+def retain_failure(result, previous):
+    if result.pending and previous.get("status") == "down":
+        result.status = "down"
+        result.reasons.append("Awaiting a finished run")
+
+
 def check_bot(cfg: BotConfig, now_utc: datetime) -> BotStatus:
     url = os.getenv(cfg.supabase_url_env)
     key = os.getenv(cfg.supabase_key_env)
@@ -355,13 +395,24 @@ def check_bot(cfg: BotConfig, now_utc: datetime) -> BotStatus:
     stuck_query_failed  = False
 
     # Last started run
+    terminal_stamp = None
+    latest_status = None
+    in_flight = False
     last_run_dt: Optional[datetime] = None
     minutes_since: Optional[float]  = None
     try:
         runs = sb.table(cfg.runs_table).select(
             f"{cfg.runs_started_col}, {cfg.runs_status_col}"
-        ).order(cfg.runs_started_col, desc=True).limit(1).execute()
+        ).order(cfg.runs_started_col, desc=True).limit(RULES["window"]).execute()
         if runs.data and isinstance(runs.data, list) and isinstance(runs.data[0], dict):
+            # Only skip explicit active rows. Unknown outcomes cannot expose older success.
+            for row in runs.data:
+                latest_status = run_label(row.get(cfg.runs_status_col)) if isinstance(row, dict) else ""
+                if latest_status not in RULES["active"]:
+                    if isinstance(row, dict):
+                        terminal_stamp = row.get(cfg.runs_started_col)
+                    break
+                in_flight = True
             ts = runs.data[0].get(cfg.runs_started_col)
             if isinstance(ts, str):
                 last_run_dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
@@ -379,7 +430,9 @@ def check_bot(cfg: BotConfig, now_utc: datetime) -> BotStatus:
         ).eq(cfg.runs_status_col, cfg.runs_running_val).lt(
             cfg.runs_started_col, stuck_threshold
         ).execute()
-        stuck_count = stuck.count or 0
+        if type(stuck.count) is not int or stuck.count < 0:
+            raise ValueError("missing or invalid exact count")
+        stuck_count = stuck.count
     except Exception as e:
         stuck_query_failed = True
         reasons.append(f"stuck-runs query failed: {e}")
@@ -391,7 +444,9 @@ def check_bot(cfg: BotConfig, now_utc: datetime) -> BotStatus:
         errs = sb.table(cfg.errors_table).select(
             "id", count="exact"
         ).gte(cfg.errors_ts_col, since).execute()
-        errors_6h = errs.count or 0
+        if type(errs.count) is not int or errs.count < 0:
+            raise ValueError("missing or invalid exact count")
+        errors_6h = errs.count
     except Exception as e:
         errors_query_failed = True
         reasons.append(f"{cfg.errors_table} query failed: {e}")
@@ -421,6 +476,23 @@ def check_bot(cfg: BotConfig, now_utc: datetime) -> BotStatus:
         status = "down"
         reasons.append(f"{stuck_count} stuck run(s) > {STUCK_RUN_MINUTES} min old")
 
+    # Dedicated runs tables use different terminal labels. Keep age and
+    # stuck-run severity, including the existing policy for in-flight runs.
+    if cfg.name in ("Stock", "Crypto") and last_run_dt is not None:
+        status = apply_outcome(status, reasons, cfg.name, latest_status, minutes_since)
+
+        if in_flight and status == "healthy":
+            # The first non-active row is a success. Validate its own start
+            # time so a new start cannot refresh stale or malformed evidence.
+            try:
+                finished_start = datetime.fromisoformat(terminal_stamp.replace("Z", "+00:00"))
+                age = (now_utc - finished_start).total_seconds() / 60
+                if finished_start > last_run_dt or age > cfg.expected_minutes:
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                status = "degraded"
+                reasons.append("Missing, unordered or stale completed run timestamp")
+
     # Fail closed on query errors: if a sub-query failed silently, don't claim healthy.
     if (errors_query_failed or stuck_query_failed) and status == "healthy":
         status = "degraded"
@@ -431,7 +503,8 @@ def check_bot(cfg: BotConfig, now_utc: datetime) -> BotStatus:
         last_run=last_run_dt, minutes_since_run=minutes_since,
         errors_6h=errors_6h, stuck_runs=stuck_count,
         reasons=reasons,
-        runs_query_failed=runs_query_failed,
+        runs_query_failed=runs_query_failed, in_flight=in_flight,
+        confirmed_success=status == "healthy" and latest_status in RULES["success"].get(cfg.name, ()),
     )
 
 
@@ -457,11 +530,11 @@ def _post_with_retry(url: str, payload: dict, max_attempts: int = 3) -> Optional
     last_exc: Optional[Exception] = None
     for attempt in range(1, max_attempts + 1):
         try:
-            resp = requests.post(url, json=payload, timeout=10)
-            # 2xx = good. 4xx = client error, no point retrying.
+            resp = requests.post(url, json=payload, timeout=10, allow_redirects=False)
+            # Only the original endpoint can acknowledge this batch.
             if 200 <= resp.status_code < 300:
                 return resp
-            if 400 <= resp.status_code < 500:
+            if 300 <= resp.status_code < 500:
                 print(f"[discord] {resp.status_code} (no retry): {resp.text[:200]}")
                 return resp
             print(f"[discord] {resp.status_code} on attempt {attempt}: {resp.text[:200]}")
@@ -475,13 +548,11 @@ def _post_with_retry(url: str, payload: dict, max_attempts: int = 3) -> Optional
     return None
 
 
-def send_discord_alert(webhook: str, statuses: list[BotStatus], event: str) -> None:
-    """
-    event: "alert" | "recovered"
-    """
-    if not webhook:
+def send_discord_alert(webhook: str, statuses: list[BotStatus], event: str) -> bool:
+    """True only for an acknowledged alert or recovery batch."""
+    if not webhook or not webhook.strip():
         print("[discord] No webhook configured — skipping send")
-        return
+        return False
 
     title = "🚨 Bot Health Alert" if event == "alert" else "✅ Bot Recovered"
     color = STATUS_COLOR["down"] if event == "alert" else STATUS_COLOR["recovered"]
@@ -514,6 +585,8 @@ def send_discord_alert(webhook: str, statuses: list[BotStatus], event: str) -> N
     resp = _post_with_retry(webhook, {"embeds": [embed]})
     if resp is not None and 200 <= resp.status_code < 300:
         print(f"[discord] {event} alert sent")
+        return True
+    return False
 
 
 # ── De-dup decision logic ─────────────────────────────────────────────────────
@@ -523,11 +596,10 @@ def should_alert(prev: dict, current: BotStatus, now_utc: datetime) -> tuple[boo
     Returns (should_send, event_type).
     event_type: "alert" | "recovered" | ""
 
-    NOTE: prev_status is the *last meaningful* status (we never store "muted"
-    as a transition state; see main()). So a stock bot that was "down" before
-    market close is still "down" in prev_status when market reopens.
+    Delivery transitions follow the last acknowledged event, even when a
+    newer observation was recorded. Old cache entries use status as before.
     """
-    prev_status         = prev.get("status", "healthy")
+    prev_status = prev.get("notified_status", prev.get("status", "healthy"))
     prev_last_alert_iso = prev.get("last_alert_at")
 
     # Treat unexpected stored values as "healthy" so a bad cache state can't
@@ -538,6 +610,11 @@ def should_alert(prev: dict, current: BotStatus, now_utc: datetime) -> tuple[boo
     # Never alert on muted state itself
     if current.status == "muted":
         return False, ""
+
+    if current.pending and current.status == "healthy":
+        return False, ""
+    if prev_status == "degraded" and current.status == "down":
+        return True, "alert"
 
     # Recovery: was bad, now healthy
     if prev_status in ("degraded", "down") and current.status == "healthy":
@@ -614,8 +691,9 @@ def mark_stuck_runs_abandoned(cfg: BotConfig) -> tuple[int, str]:
         ).eq(cfg.runs_status_col, cfg.runs_running_val).lt(
             cfg.runs_started_col, threshold
         ).execute()
-        count = stuck.count or 0
-
+        count = getattr(stuck, "count", None)
+        if type(count) is not int or count < 0:
+            return 0, "cleanup skipped: missing or invalid exact count"
         if count == 0:
             return 0, "no stuck runs to clean"
 
@@ -748,17 +826,18 @@ def record_restart(state_entry: dict, now_utc: datetime) -> dict:
     return state_entry
 
 
-def send_recovery_notice(webhook: str, bot_name: str, action: str, detail: str) -> None:
+def send_recovery_notice(webhook: str, bot_name: str, action: str, detail: str) -> bool:
     """One-line Discord notice for recovery actions."""
-    if not webhook:
-        return
+    if not webhook or not webhook.strip():
+        return False
     embed = {
         "title": f"🔧 Recovery Action: {bot_name}",
         "description": f"**{action}**\n{detail}",
         "color": 0x4f46e5,  # indigo to distinguish from alerts
         "footer": {"text": f"Bot Health Monitor · {datetime.now(timezone.utc).strftime('%H:%M UTC')}"},
     }
-    _post_with_retry(webhook, {"embeds": [embed]})
+    resp = _post_with_retry(webhook, {"embeds": [embed]})
+    return resp is not None and 200 <= resp.status_code < 300
 
 
 # ── Trading Bot League bots ───────────────────────────────────────────────────
@@ -806,39 +885,63 @@ LEAGUE_COVERED_ELSEWHERE = {
 LEAGUE_MARKET_HOURS_ONLY = True
 
 
-def check_league_bots(now_utc: datetime) -> list[BotStatus]:
-    """Return a BotStatus for every enabled bot in the League registry.
+@dataclass
+class LeagueResult:
+    outcome: Literal["success", "failed", "unavailable", "partial"]
+    bots: list[BotStatus] = field(default_factory=list)
+    detail: str = ""
 
-    Silent no-op when LEAGUE_SUPABASE_URL / LEAGUE_SUPABASE_ANON_KEY are
-    unset, so this is additive and cannot break the existing two-bot flow.
-    """
-    url = os.getenv("LEAGUE_SUPABASE_URL")
-    key = os.getenv("LEAGUE_SUPABASE_ANON_KEY")
+
+def _league_rows(client, table: str) -> list:
+    result = client.table(table).select("*").execute()
+    if getattr(result, "error", None) or not isinstance(result.data, list):
+        raise ValueError("invalid League result")
+    return result.data
+
+
+def _index_bots(rows: list) -> tuple[dict, bool]:
+    # Conflicting rows cannot safely establish a transition for that bot.
+    indexed = {}
+    rejected = set()
+    invalid = False
+    for row in rows:
+        key = row.get("bot_id") if isinstance(row, dict) else None
+        if not isinstance(key, str) or not key.strip():
+            invalid = True
+        elif key in indexed or key in rejected:
+            indexed.pop(key, None)
+            rejected.add(key)
+        else:
+            indexed[key] = row
+    return indexed, invalid or bool(rejected)
+
+
+def check_league_bots(now_utc: datetime) -> LeagueResult:
+    """Keep collection quality independent of each observed bot's health."""
+    url = os.getenv("LEAGUE_SUPABASE_URL", "").strip()
+    key = os.getenv("LEAGUE_SUPABASE_ANON_KEY", "").strip()
+    if not url and not key:
+        return LeagueResult("unavailable", detail="optional League monitoring disabled")
     if not url or not key:
-        print("[league] LEAGUE_SUPABASE_URL/ANON_KEY not set — League bots "
-              "are NOT being monitored")
-        return []
+        return LeagueResult("failed", detail="incomplete League configuration")
 
     try:
         sb = create_client(url, key)
-        reg = sb.table("bot_registry").select("*").execute()
-        sts = sb.table("bot_status").select("*").execute()
-    except Exception as e:  # noqa: BLE001
-        print(f"[league] query failed: {e}")
-        return []
-
-    status_by_bot = {
-        r.get("bot_id"): r for r in (sts.data or []) if isinstance(r, dict)
-    }
+        registry, partial = _index_bots(_league_rows(sb, "bot_registry"))
+    except Exception:  # client errors may include sensitive connection details
+        return LeagueResult("failed", detail="registry read failed")
+    if not registry:
+        if partial:
+            return LeagueResult("failed", detail="no valid registry rows")
+        return LeagueResult("success", detail="empty registry")
+    try:
+        status_by_bot, invalid = _index_bots(_league_rows(sb, "bot_status"))
+        partial |= invalid
+    except Exception:
+        return LeagueResult("partial", detail="registry available, status read failed")
 
     out: list[BotStatus] = []
-    for r in (reg.data or []):
-        if not isinstance(r, dict):
-            continue
-        bot_id = r.get("bot_id")
-        if not bot_id:
-            continue
-
+    for bot_id, r in registry.items():
         # Retired bots are not failures. Skip entirely rather than alerting
         # forever on something deliberately switched off.
         if r.get("status") in ("killed", "disabled"):
@@ -862,18 +965,25 @@ def check_league_bots(now_utc: datetime) -> list[BotStatus]:
             continue
 
         name = f"League/{bot_id}"
-        st = status_by_bot.get(bot_id) or {}
+        if bot_id not in status_by_bot:
+            partial = True
+            continue
+        st = status_by_bot[bot_id]
         reasons: list[str] = []
 
-        hb_raw = st.get("last_heartbeat_at")
+        if "last_heartbeat_at" not in st:
+            partial = True
+            continue
+        hb_raw = st["last_heartbeat_at"]
         hb_dt = None
         minutes_since = None
-        if isinstance(hb_raw, str):
+        if hb_raw is not None:
             try:
                 hb_dt = datetime.fromisoformat(hb_raw.replace("Z", "+00:00"))
                 minutes_since = (now_utc - hb_dt).total_seconds() / 60.0
-            except Exception:  # noqa: BLE001
-                pass
+            except (AttributeError, TypeError, ValueError, OverflowError):
+                partial = True
+                continue
 
         cadence = r.get("expected_cadence_minutes") or LEAGUE_DEFAULT_CADENCE_MIN
         try:
@@ -898,29 +1008,49 @@ def check_league_bots(now_utc: datetime) -> list[BotStatus]:
         else:
             status = "healthy"
 
-        # A failed last run is worth flagging even when the heartbeat is fresh.
-        last_run_status = st.get("last_run_status")
-        if last_run_status in ("failed", "timeout"):
+        label = run_label(st.get("last_run_status"))
+        # A fresh start is neutral. Preserve stored health and notification
+        # history until a terminal observation arrives. Staleness still wins.
+        if (label in RULES["active"] and status == "healthy"
+                and minutes_since >= -FUTURE_TOLERANCE_SECONDS / 60
+                and st.get("health") in (None, "healthy")):
+            status = "muted"
+            reasons.append("Awaiting completed League run")
+        else:
+            status = apply_outcome(status, reasons, "League", label, minutes_since)
+        if st.get("health") == "down":
             status = "down"
-            reasons.append(f"last run {last_run_status}"
-                           + (f": {st['last_error_msg']}" if st.get("last_error_msg") else ""))
-        elif last_run_status == "warning" and status == "healthy":
+            reasons.append("Explicit down heartbeat")
+        elif status == "healthy" and st.get("health") in ("degraded", "unknown"):
             status = "degraded"
-            reasons.append("last run completed with warnings")
+            reasons.append("Heartbeat health unavailable or degraded")
 
         out.append(BotStatus(
             name=name, status=status,
             last_run=hb_dt, minutes_since_run=minutes_since,
+            in_flight=label in RULES["active"],
             errors_6h=0, stuck_runs=0,
             reasons=reasons,
         ))
 
-    return out
+    if partial:
+        return LeagueResult("partial", out, "missing or invalid League rows")
+    return LeagueResult("success", out)
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+# Actions serializes workflow runs. Also serialize callers sharing this
+# process so a second pass reads the first pass's delivery receipts.
+_pass_lock = Lock()
+
+
 def main() -> int:
+    with _pass_lock:
+        return _monitor_pass()
+
+
+def _monitor_pass() -> int:
     now_utc = datetime.now(timezone.utc)
     _warn_if_holidays_stale(now_utc)
     webhook = os.getenv("HEALTH_WEBHOOK_URL", "")
@@ -933,6 +1063,7 @@ def main() -> int:
     for cfg in BOTS:
         bot_cfgs[cfg.name] = cfg
         s = check_bot(cfg, now_utc)
+        retain_failure(s, state.get(s.name, {}))
         statuses.append(s)
         emoji = STATUS_EMOJI.get(s.status, "❓")
         ms = f"{s.minutes_since_run:.0f}m" if s.minutes_since_run is not None else "—"
@@ -944,7 +1075,10 @@ def main() -> int:
     # League bots — same alerting path, no recovery actions (they have no
     # workflow_dispatch target and are not in bot_cfgs, so
     # should_attempt_restart is never reached for them).
-    for s in check_league_bots(now_utc):
+    league = check_league_bots(now_utc)
+    print(f"[league] {league.outcome}: {len(league.bots)} checked. {league.detail}")
+    for s in league.bots:
+        retain_failure(s, state.get(s.name, {}))
         statuses.append(s)
         emoji = STATUS_EMOJI.get(s.status, "❓")
         ms = f"{s.minutes_since_run:.0f}m" if s.minutes_since_run is not None else "—"
@@ -965,25 +1099,30 @@ def main() -> int:
         # Don't blow these away — they need to persist across runs.
         new_state[s.name] = dict(prev)
 
-        # IMPORTANT: do NOT overwrite the persisted status with "muted".
-        # Otherwise a degraded/down bot that hits an off-hours window
-        # would lose its prev_status and we'd miss the next transition alert.
+        # A muted observation provides no change in observed health.
         if s.status != "muted":
             new_state[s.name]["status"] = s.status
 
         if should_send:
-            if event == "alert":
-                alerts.append(s)
-                new_state[s.name]["last_alert_at"] = now_utc.isoformat()
-            elif event == "recovered":
-                recoveries.append(s)
-                new_state[s.name]["last_alert_at"] = None
+            (alerts if event == "alert" else recoveries).append(s)
 
-    # Send pings (one Discord embed per event type, batched)
-    if alerts:
-        send_discord_alert(webhook, alerts, "alert")
-    if recoveries:
-        send_discord_alert(webhook, recoveries, "recovered")
+    # Each Discord request acknowledges one whole batch. A failed recovery
+    # is still owed even after the observed status changes to healthy.
+    delivery_failed = False
+    for event, batch in (("alert", alerts), ("recovered", recoveries)):
+        if not batch:
+            continue
+        delivered = send_discord_alert(webhook, batch, event)
+        if not delivered:
+            delivery_failed = True
+        acknowledged = datetime.now(timezone.utc).isoformat() if delivered else None
+        for s in batch:
+            entry = new_state[s.name]
+            if delivered:
+                entry["notified_status"] = s.status
+                entry["last_alert_at"] = acknowledged if event == "alert" else None
+            else:
+                entry.setdefault("notified_status", state.get(s.name, {}).get("status", "healthy"))
 
     # ── RECOVERY ACTIONS ────────────────────────────────────────────────
     # Both auto-restart and stuck-run cleanup are gated behind explicit
@@ -1044,17 +1183,23 @@ def main() -> int:
                 except Exception:
                     pass
             if not already_alerted:
-                send_recovery_notice(
+                delivered = send_recovery_notice(
                     webhook, s.name, "Low trade activity",
                     f"No trades in {days_since} days. Strategy filters may be suppressing signals — "
                     f"this is informational, no auto-action taken."
                 )
-                new_state[s.name]["last_low_activity_alert"] = now_utc.isoformat()
+                if delivered:
+                    new_state[s.name]["last_low_activity_alert"] = datetime.now(timezone.utc).isoformat()
+                else:
+                    delivery_failed = True
 
     save_status_state(new_state)
 
     # ─── 4. Dead-man's switch ────────────────────────────────────────────
-    # Ping AFTER all work completed successfully. See ping_deadman.
+    # An incomplete pass is not an all-clear. Keep valid observations above.
+    if league.outcome in ("failed", "partial") or delivery_failed:
+        print("[monitor] incomplete collection or notification delivery")
+        return 1
     ping_deadman()
 
     # Exit non-zero if any bot is down — useful for visible GHA red-X status

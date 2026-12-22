@@ -1,0 +1,6 @@
+{
+  "active": ["running", "started", "in_progress", "in-progress", "in progress"],
+  "failure": ["error", "failed", "timeout", "timed_out", "timed out", "timed-out"],
+  "success": {"Stock": ["success"], "Crypto": ["completed", "success"], "League": ["success"]},
+  "window": 50
+}
